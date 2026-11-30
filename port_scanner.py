@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 import socket
-from random import uniform
+from random import uniform, shuffle
 from tqdm import tqdm
 from shlex import split
 from datetime import date
@@ -26,6 +26,7 @@ lock = Lock()
 thread_count = 100
 delay = 0.0
 jitter = 0.0
+round_robin = False
 
 def get_time():
     return strftime("%H:%M:%S", localtime())
@@ -44,6 +45,7 @@ def get_arguments():
     parser.add_argument('-d', "--timeout", type=float, help="Timeout for Single Port Scan")
     parser.add_argument('-D', "--delay", type=float, help=f"Delay (in seconds) between each Port Scan (Default={delay})", default=delay)
     parser.add_argument('-j', "--jitter", type=float, help=f"Random Jitter (in seconds) applied symmetrically as Delay +/- Jitter between each Port Scan (Default={jitter})", default=jitter)
+    parser.add_argument('-R', "--round-robin", action="store_true", help=f"Round-robin scan order: interleave (host, port) probes across all hosts (random host order per cycle, random ports) instead of finishing one host before the next. Spreads load so each host sees far fewer probes per second. Pair with -T 1 -D/-j for a precise global rate (Default={round_robin})", default=round_robin)
     parser.add_argument('-T', "--threads", type=int, help=f"Number of Threads for Port Scanning (Default={thread_count})", default=thread_count)
     parser.add_argument('-l', "--load", type=str, help="Load Targets from a file")
     parser.add_argument('-r', "--read", type=str, help="File to read a Previous Scan Result")
@@ -51,11 +53,12 @@ def get_arguments():
     return parser.parse_args()
 
 class PortScanner():
-    def __init__(self, hosts, ports=None, thread_count=100, ping_hosts=False, timeout=None, delay=0.0, jitter=0.0):
+    def __init__(self, hosts, ports=None, thread_count=100, ping_hosts=False, timeout=None, delay=0.0, jitter=0.0, round_robin=False):
         self.hosts = hosts
         self.timeout = timeout
         self.delay = delay
         self.jitter = jitter
+        self.round_robin = round_robin
         self.ports = list(range(0, 65537)) if ports == None else ports
         self.thread_count = thread_count
         self.ping_hosts = ping_hosts
@@ -106,6 +109,37 @@ class PortScanner():
                     # jitter => a random wait in [8, 12]s), clamped at 0 so a jitter
                     # larger than the delay can never produce a negative sleep.
                     sleep(max(0.0, self.delay + uniform(-self.jitter, self.jitter)))
+    def build_round_robin(self):
+        # Interleave (host, port) probes across hosts: random port order per host,
+        # then round-robin over hosts (random host order each cycle) so consecutive
+        # probes land on different hosts. No single host is swept back-to-back, so
+        # its per-second probe rate is 1/Nth of the global rate (N = active hosts).
+        pools = {host: list(self.ports) for host in self.hosts}
+        for host in pools:
+            shuffle(pools[host])
+        order = []
+        while any(pools.values()):
+            active = [host for host in self.hosts if pools[host]]
+            shuffle(active)
+            for host in active:
+                order.append((host, pools[host].pop()))
+        return order
+    def scanner_round_robin(self, queue):
+        while True:
+            try:
+                host, port = queue.get_nowait()
+            except Empty:
+                break
+            if self.checkPort(host, port):
+                with lock:
+                    self.bar.write(display(':', f"Open => {Back.MAGENTA}{host}:{port}{Back.RESET}", return_string=True))
+                    self.open_ports[host].append(port)
+            self.bar.update(1)
+            # Pace between probes (symmetric delay +/- jitter, clamped at 0). With
+            # -T 1 this is the exact global inter-probe interval; skipped on the
+            # last probe so the scan doesn't end on a dead wait.
+            if (self.delay or self.jitter) and not queue.empty():
+                sleep(max(0.0, self.delay + uniform(-self.jitter, self.jitter)))
     def scan(self):
         t1 = time()
         if self.ping_hosts:
@@ -124,14 +158,23 @@ class PortScanner():
             self.hosts = [host for host in self.hosts if host not in self.down_hosts]
             self.open_ports = {host: [] for host in self.hosts}
             display('+', f"Total Alive Hosts = {Back.MAGENTA}{len(self.open_ports)}{Back.RESET}")
-        display(':', f"Starting Port Scanning {Back.MAGENTA}{self.thread_count} Threads{Back.RESET}")
+        mode = "Round-Robin" if self.round_robin else f"{self.thread_count} Threads"
+        display(':', f"Starting Port Scanning {Back.MAGENTA}{mode}{Back.RESET}")
         threads = []
         queue = Queue()
         self.bar = tqdm(desc="Port Scanning", position=0, total=len(self.hosts) * len(self.ports), unit="port", dynamic_ncols=True)
-        for host in self.hosts:
-            queue.put(host)
+        if self.round_robin:
+            # One interleaved (host, port) work queue shared by all threads.
+            for item in self.build_round_robin():
+                queue.put(item)
+            worker = lambda: self.scanner_round_robin(queue)
+        else:
+            # One host per work item; each thread sweeps a whole host's ports.
+            for host in self.hosts:
+                queue.put(host)
+            worker = lambda: self.scanner(queue, self.ports)
         for thread_index in range(self.thread_count):
-            threads.append(Thread(target=self.scanner, args=(queue, self.ports, )))
+            threads.append(Thread(target=worker))
             threads[-1].start()
         for thread in threads:
             thread.join()
@@ -188,8 +231,10 @@ if __name__ == "__main__":
         ports = data.port.split(',')
         ports = [int(port.strip()) for port in ports]
     result = {}
-    scanner = PortScanner(data.target, ports=ports, thread_count=data.threads, ping_hosts=data.ping, timeout=data.timeout, delay=data.delay, jitter=data.jitter)
+    scanner = PortScanner(data.target, ports=ports, thread_count=data.threads, ping_hosts=data.ping, timeout=data.timeout, delay=data.delay, jitter=data.jitter, round_robin=data.round_robin)
     display(':', f"Starting Port Scan on {Back.MAGENTA}{len(data.target)} Targets{Back.RESET} for {Back.MAGENTA}{len(ports)}{Back.RESET} ports with {Back.MAGENTA}{data.threads} Threads{Back.RESET} ")
+    if data.round_robin:
+        display(':', f"Scan order: {Back.MAGENTA}Round-Robin{Back.RESET} (interleaved across hosts; each host sees ~1/{len(data.target)} of the probe rate)")
     if data.delay or data.jitter:
         display(':', f"Pacing each Port Scan with {Back.MAGENTA}{data.delay}s Delay{Back.RESET} +/- {Back.MAGENTA}{data.jitter}s Jitter{Back.RESET}")
     result, host_down, time_taken = scanner.scan()
