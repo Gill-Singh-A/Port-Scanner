@@ -43,7 +43,7 @@ def get_arguments():
     parser.add_argument('-P', "--ping", action="store_true", help=f"Ping to check Alive Hosts (True/False, Default={ping_hosts})", default=ping_hosts)
     parser.add_argument('-d', "--timeout", type=float, help="Timeout for Single Port Scan")
     parser.add_argument('-D', "--delay", type=float, help=f"Delay (in seconds) between each Port Scan (Default={delay})", default=delay)
-    parser.add_argument('-j', "--jitter", type=float, help=f"Maximum random Jitter (in seconds) added to the Delay between each Port Scan (Default={jitter})", default=jitter)
+    parser.add_argument('-j', "--jitter", type=float, help=f"Random Jitter (in seconds) applied symmetrically as Delay +/- Jitter between each Port Scan (Default={jitter})", default=jitter)
     parser.add_argument('-T', "--threads", type=int, help=f"Number of Threads for Port Scanning (Default={thread_count})", default=thread_count)
     parser.add_argument('-l', "--load", type=str, help="Load Targets from a file")
     parser.add_argument('-r', "--read", type=str, help="File to read a Previous Scan Result")
@@ -102,7 +102,10 @@ class PortScanner():
                         self.open_ports[host].append(port)
                 self.bar.update(1)
                 if (self.delay or self.jitter) and index != len(ports) - 1:
-                    sleep(self.delay + uniform(0, self.jitter))
+                    # Symmetric jitter: wait delay +/- jitter (e.g. 10s delay, 2s
+                    # jitter => a random wait in [8, 12]s), clamped at 0 so a jitter
+                    # larger than the delay can never produce a negative sleep.
+                    sleep(max(0.0, self.delay + uniform(-self.jitter, self.jitter)))
     def scan(self):
         t1 = time()
         if self.ping_hosts:
@@ -188,7 +191,7 @@ if __name__ == "__main__":
     scanner = PortScanner(data.target, ports=ports, thread_count=data.threads, ping_hosts=data.ping, timeout=data.timeout, delay=data.delay, jitter=data.jitter)
     display(':', f"Starting Port Scan on {Back.MAGENTA}{len(data.target)} Targets{Back.RESET} for {Back.MAGENTA}{len(ports)}{Back.RESET} ports with {Back.MAGENTA}{data.threads} Threads{Back.RESET} ")
     if data.delay or data.jitter:
-        display(':', f"Pacing each Port Scan with {Back.MAGENTA}{data.delay}s Delay{Back.RESET} + up to {Back.MAGENTA}{data.jitter}s Jitter{Back.RESET}")
+        display(':', f"Pacing each Port Scan with {Back.MAGENTA}{data.delay}s Delay{Back.RESET} +/- {Back.MAGENTA}{data.jitter}s Jitter{Back.RESET}")
     result, host_down, time_taken = scanner.scan()
     display('+', f"Port Scan Finished!\n")
     display(':', f"Time Taken for Full Scan = {Back.MAGENTA}{time_taken}{Back.RESET}\n")

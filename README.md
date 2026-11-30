@@ -73,7 +73,7 @@ Port Scanner
 | `-P`, `--ping`       | Enable ping check for alive hosts |
 | `-d`, `--timeout`    | Timeout for each port scan        |
 | `-D`, `--delay`      | Delay (seconds) between each port scan (default: 0) |
-| `-j`, `--jitter`     | Max random jitter (seconds) added to the delay (default: 0) |
+| `-j`, `--jitter`     | Random jitter (seconds) applied symmetrically as delay +/- jitter (default: 0) |
 | `-T`, `--threads`    | Number of threads (default: 100)  |
 | `-l`, `--load`       | Load targets from file            |
 | `-r`, `--read`       | Read previous scan results        |
